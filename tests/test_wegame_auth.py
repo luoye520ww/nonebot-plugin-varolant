@@ -189,15 +189,44 @@ class WegameAuthTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(client._refresh_due())
 
-    async def test_live_event_lookup_starts_with_match_info(self):
-        client = WegameClient({"tgp_ticket": "ticket", "ct": "ct"})
-        client.get_match_info = AsyncMock(return_value={"eventId": "event"})
-        client.get_user_game_info = AsyncMock(return_value={})
-        client.get_my_room = AsyncMock(return_value={})
-        self.assertEqual(await client.find_live_event_id(), "event")
-        client.get_match_info.assert_awaited_once()
-        client.get_user_game_info.assert_not_awaited()
-        client.get_my_room.assert_not_awaited()
+    async def test_live_lookup_skips_league_popup_and_stops_at_room(self):
+        client = WegameClient({})
+        client._post = AsyncMock(side_effect=[{}, {"my_room": {"apEventId": "room-event"}}])
+        self.assertEqual(await client.find_live_event_id(), "room-event")
+        self.assertEqual([c.args[0] for c in client._post.await_args_list], [
+            "wegame.pallas.val.ValTeamUp/GetUserGameInfo",
+            "wegame.pallas.val.ValTeamUp/GetMyRoom",
+        ])
+
+    async def test_completed_history_does_not_imply_a_live_event(self):
+        client = WegameClient({})
+        client._post = AsyncMock(side_effect=[
+            {}, {}, {"battles": [{"apEventId": "old", "isCompleted": 1}]},
+        ])
+        self.assertEqual(await client.find_live_event_id(), "")
+
+    async def test_web_radar_and_weapon_requests(self):
+        from unittest.mock import Mock
+        radar = {"kda": 1.7, "acs": 151.1, "round_average_hurt": 103, "accurate_defeat_rate": 0.2}
+        gun = {"name": "warden", "type": "Weapon", "kill": 3}
+        payloads = [radar, {"weapons": [gun, {"type": "Ability"}, {}, None, {"type": "weapon"}]}]
+        session = FakeSession()
+        def post(*args, **kwargs):
+            response = FakeResponse()
+            response.read = AsyncMock(return_value=json.dumps(payloads.pop(0)).encode())
+            return response
+        session.post = Mock(side_effect=post)
+        client = WegameClient({})
+        client._session = session
+        client._refresh_checked = True
+        self.assertEqual(await client.get_radar("act", "role"), radar)
+        self.assertEqual(await client.get_weapons("role"), [gun])
+        self.assertEqual([(c.args[0], c.kwargs["json"]) for c in session.post.call_args_list], [
+            (wegame.BASE_URL + "wegame.web.val.ValCareerData/GetRadarInfo",
+             {"target_subject": "role", "sid": "act", "queue_id": "255", "from_src": "valorant_web"}),
+            (wegame.BASE_URL + "wegame.pallas.game.ValBattle/GetWeapon",
+             {"subject": "role", "from_src": "valorant_web"}),
+        ])
 
 
 class DatabaseAndMvalAuthTest(unittest.IsolatedAsyncioTestCase):

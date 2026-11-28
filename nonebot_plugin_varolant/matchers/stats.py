@@ -1,4 +1,5 @@
 import asyncio
+import math
 from typing import Any, Dict, List, Optional, Tuple
 
 from nonebot import on_regex
@@ -18,6 +19,7 @@ from ..core.render import (
     build_stats_image,
     build_weapon_image,
     fetch_images,
+    render_card,
 )
 from ..core.wegame import WegameClient, WegameError, WegameRole
 
@@ -30,7 +32,7 @@ report_cmd = on_regex(rf"^(?:/)?{_P}\s*战报(?:\s+([\s\S]+?))?\s*$", rule=_RULE
 map_cmd = on_regex(rf"^(?:/)?{_P}\s*地图(?:\s+([\s\S]+?))?\s*$", rule=_RULE, priority=10, block=True)
 champions_cmd = on_regex(rf"^(?:/)?{_P}\s*英雄(?:池)?\s*$", rule=_RULE, priority=10, block=True)
 friends_cmd = on_regex(rf"^(?:/)?{_P}\s*开黑\s*$", rule=_RULE, priority=10, block=True)
-weapon_cmd = on_regex(rf"^(?:/)?{_P}\s*击杀\s*$", rule=_RULE, priority=10, block=True)
+weapon_cmd = on_regex(rf"^(?:/)?{_P}\s*(?:击杀|武器)\s*$", rule=_RULE, priority=10, block=True)
 
 
 def _num(value: Any, default: float = 0.0) -> float:
@@ -71,7 +73,6 @@ def _battle_to_match(row: Dict[str, Any]) -> MatchRow:
         deaths=_int(b.get("statsDeaths") or b.get("deaths")),
         assists=_int(b.get("statsAssists") or b.get("assists")), acs=acs,
         agent_id=str(b.get("characterId") or ""),
-        agent_name=names.agent_name(str(b.get("characterId") or "")),
         map_id=str(b.get("mapId") or ""), mode_key=str(b.get("queueId") or ""),
         rank_tier_after=tier or None, rr_earned=_int(rr) if rr not in (None, "") else None,
         is_match_mvp=bool(_int(b.get("isMatchMvp") or b.get("mvpsvp"))),
@@ -175,7 +176,6 @@ def _detail_player_to_match(
         assists=_int(player.get("statsAssists")),
         acs=score / rounds_played if rounds_played else 0,
         agent_id=aid,
-        agent_name=names.agent_name(aid),
         map_id=str(view.get("mapId") or ""),
         mode_key=str(view.get("queueId") or ""),
         rank_tier_after=tier or None,
@@ -276,7 +276,8 @@ async def _do_stats(matcher, user_id: str, keyword: str) -> None:
             except WegameError:
                 logger.warning("当前赛季摘要获取失败，使用近期对局聚合数据")
         icons = await _agent_images([row.agent_id for row in rows])
-        image = build_stats_image(
+        image = await render_card(
+            build_stats_image,
             PlayerBrief(
                 role_id=target.subject,
                 name=target.name + ("（共同对局）" if shared_only else ""),
@@ -365,13 +366,14 @@ async def _handle_teammates(event: MessageEvent):
             )
             return
         try:
-            battle["rounds"] = await client.get_round_list(event_id)
+            battle["rounds"] = await client.get_round_list(event_id, me.subject)
         except WegameError as e:
             logger.warning(f"逐回合数据获取失败，使用比分汇总兜底: {e}")
         icons = await _agent_images([
             str(player.get("characterId") or "") for player in players
         ])
-        image = build_battle_detail_image(
+        image = await render_card(
+            build_battle_detail_image,
             battle, me.subject, live=(source == "live"), agent_icons=icons,
         )
         await teammate_cmd.finish(MessageSegment.image(image), reply_message=True)
@@ -425,6 +427,25 @@ def _hero_views(items: List[Dict[str, Any]], data: Dict[str, Any]) -> List[Dict[
     return out
 
 
+async def _optional_radar(client: WegameClient, sid: str, subject: str) -> Dict[str, float]:
+    try:
+        raw = await client.get_radar(sid, subject)
+        values = {
+            "kda": float(raw["kda"]),
+            "head_shot_rate": float(raw["accurate_defeat_rate"]),
+            "acs": float(raw["acs"]),
+            "damage_avg": float(raw["round_average_hurt"]),
+        }
+        if not all(math.isfinite(value) and value >= 0 for value in values.values()):
+            return {}
+        if values["head_shot_rate"] > 1:
+            values["head_shot_rate"] /= 100
+        return values
+    except Exception as e:
+        logger.warning(f"赛季雷达暂不可用（{type(e).__name__}），继续生成战报")
+        return {}
+
+
 @report_cmd.handle()
 async def _handle_report(event: MessageEvent, args: Tuple[Any, ...] = RegexGroup()):
     client = await _client_or_hint(report_cmd, event.get_user_id())
@@ -436,7 +457,7 @@ async def _handle_report(event: MessageEvent, args: Tuple[Any, ...] = RegexGroup
         data = await gameinfo.load_gameinfo()
         picked = _pick_season(data, keyword)
         if not picked:
-            await report_cmd.finish(f"没找到赛季「{keyword}」", reply_message=True)
+            await report_cmd.finish(f"没找到赛季「{keyword}」" if keyword else "当前赛季资料暂未同步，请稍后再试", reply_message=True)
             return
         sid, season_name = picked
         raw = await client.get_battle_report(sid, me.subject)
@@ -445,18 +466,10 @@ async def _handle_report(event: MessageEvent, args: Tuple[Any, ...] = RegexGroup
             await report_cmd.finish(f"「{season_name}」暂无你的赛季数据", reply_message=True)
             return
         heroes = _hero_views((raw.get("season") or {}).get("characterStats") or [], data)
-        radar = await client.get_radar(sid, me.subject)
-        radar_headshot = _num(radar.get("accurate_defeat_rate"))
-        if radar_headshot > 1:
-            radar_headshot /= 100
-        radar_view = {
-            "kda": _num(radar.get("kda")),
-            "head_shot_rate": radar_headshot,
-            "acs": _num(radar.get("acs")),
-            "damage_avg": _num(radar.get("round_average_hurt")),
-        }
+        radar_view = await _optional_radar(client, sid, me.subject)
         urls = [h["avatar_url"] for h in heroes[:5] if h.get("avatar_url")]
-        image = build_report_image(
+        image = await render_card(
+            build_report_image,
             PlayerBrief(role_id=me.subject, name=me.name), season, heroes,
             radar_view, gameinfo.agent_meta(data), await fetch_images(urls),
         )
@@ -483,14 +496,14 @@ async def _handle_map(event: MessageEvent, args: Tuple[Any, ...] = RegexGroup())
         data = await gameinfo.load_gameinfo()
         picked = _pick_season(data, keyword)
         if not picked:
-            await map_cmd.finish(f"没找到赛季「{keyword}」", reply_message=True)
+            await map_cmd.finish(f"没找到赛季「{keyword}」" if keyword else "当前赛季资料暂未同步，请稍后再试", reply_message=True)
             return
         sid, season_name = picked
         rows = await client.get_maps(sid, me.subject)
         meta_maps, meta_agents = gameinfo.map_meta(data), gameinfo.agent_meta(data)
         for row in rows:
             mid = str(row.get("id") or "")
-            info = meta_maps.get(gameinfo._norm_map_key(mid), {})
+            info = meta_maps.get(names.normalize_map_key(mid), {})
             row["name"], row["preview_url"] = info.get("name", ""), info.get("preview_url", "")
             champion = row.get("champion") or {}
             ai = gameinfo.agent_lookup(meta_agents, str(champion.get("id") or ""))
@@ -500,9 +513,10 @@ async def _handle_map(event: MessageEvent, args: Tuple[Any, ...] = RegexGroup())
         urls = [r.get("preview_url") for r in rows if r.get("preview_url")]
         urls += [(r.get("champion") or {}).get("avatar_url") for r in rows
                  if (r.get("champion") or {}).get("avatar_url")]
-        image = build_map_image(PlayerBrief(role_id=me.subject, name=me.name),
-                                season_name, rows, meta_maps, meta_agents,
-                                await fetch_images(urls))
+        image = await render_card(
+            build_map_image, PlayerBrief(role_id=me.subject, name=me.name),
+            season_name, rows, meta_maps, meta_agents, await fetch_images(urls),
+        )
         await map_cmd.finish(MessageSegment.image(image), reply_message=True)
     except MatcherException:
         raise
@@ -525,10 +539,11 @@ async def _handle_champions(event: MessageEvent):
         data = await gameinfo.load_gameinfo()
         heroes = _hero_views(await client.get_champions(me.subject), data)
         if not heroes:
-            await champions_cmd.finish("当前赛季没有英雄数据", reply_message=True)
+            await champions_cmd.finish("没有可展示的特工数据", reply_message=True)
             return
         urls = [h["avatar_url"] for h in heroes if h.get("avatar_url")]
-        image = build_champions_image(
+        image = await render_card(
+            build_champions_image,
             PlayerBrief(role_id=me.subject, name=me.name), heroes,
             gameinfo.agent_meta(data), await fetch_images(urls),
         )
@@ -551,7 +566,11 @@ async def _handle_friends(event: MessageEvent):
         return
     try:
         me = await _role(friends_cmd, client)
-        sid, _name = await gameinfo.resolve_season(client)
+        picked = gameinfo.current_season(await gameinfo.load_gameinfo())
+        if not picked:
+            await friends_cmd.finish("当前赛季资料暂未同步，请稍后再试", reply_message=True)
+            return
+        sid, _name = picked
         raw = await client.get_friends(sid, me.subject)
         friends = []
         for row in raw:
@@ -565,7 +584,7 @@ async def _handle_friends(event: MessageEvent):
         if not friends:
             await friends_cmd.finish("当前赛季没有识别到开黑队友", reply_message=True)
             return
-        image = build_friends_image(PlayerBrief(role_id=me.subject, name=me.name), friends)
+        image = await render_card(build_friends_image, PlayerBrief(role_id=me.subject, name=me.name), friends)
         await friends_cmd.finish(MessageSegment.image(image), reply_message=True)
     except MatcherException:
         raise
@@ -585,7 +604,7 @@ async def _handle_weapon(event: MessageEvent):
         return
     try:
         me = await _role(weapon_cmd, client)
-        weapons = await client.get_weapons()
+        weapons = await client.get_weapons(me.subject)
         if not weapons:
             await weapon_cmd.finish("没有武器击杀数据", reply_message=True)
             return
@@ -616,7 +635,8 @@ async def _handle_weapon(event: MessageEvent):
         pictures = await fetch_images(urls)
         for weapon in weapons:
             weapon["image_path"] = pictures.get(str(weapon.get("picture_url") or ""), "")
-        image = build_weapon_image(
+        image = await render_card(
+            build_weapon_image,
             PlayerBrief(role_id=me.subject, name=me.name), weapons,
         )
         await weapon_cmd.finish(MessageSegment.image(image), reply_message=True)

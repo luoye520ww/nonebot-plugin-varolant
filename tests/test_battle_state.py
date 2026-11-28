@@ -1,14 +1,22 @@
 import ast
+import base64
+import io
+import asyncio
+import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import nonebot
 
 nonebot.init(driver="~none")
 
 from nonebot_plugin_varolant.core import gameinfo, names, render
+from nonebot.exception import FinishedException
+from nonebot_plugin_varolant.matchers import stats
+from nonebot_plugin_varolant.core.wegame import WegameClient, WegameError, WegameRole
 from nonebot_plugin_varolant.core.render import (
     _battle_team_state,
     _load_font,
@@ -36,6 +44,68 @@ def round_row(number: int, won: bool, attack: bool, result: str = "Elimination")
 
 
 class BattleTeamStateTest(unittest.TestCase):
+    def test_catalog_updates_names_and_nested_map_assets(self):
+        maps = [{"mapId": f"/Game/Maps/HURM/{code}/{code}", "name": {"cn": name},
+                 "preview_url": f"{code}.jpg"}
+                for code, name in [("HURM_Yard", "小镇"), ("HURM_Bowl", "古城")]]
+        meta = gameinfo.map_meta({"maps": maps})
+        self.assertEqual(len(meta), 2)
+        with patch.multiple(names, _agents={}, _maps={}, _modes={}):
+            names.update_catalog({"ddd5a15c-test": {"name": "接口新名"}}, meta, [
+                {"id": "newqueue", "modeId": "Swiftplay", "name": "新玩法"},
+                {"id": "skirmish2v2", "name": "斗牛"},
+            ])
+            self.assertEqual(names.agent_name("DDD5A15C"), "接口新名")
+            self.assertEqual(names.mode_name("prefix#NewQueue"), "新玩法")
+            self.assertEqual(names.mode_name("Skirmish2v2"), "斗牛2v2")
+            for row in maps:
+                code = row["mapId"].split("/")[-1]
+                key = names.normalize_map_key(row["mapId"] + "." + code)
+                self.assertEqual(meta[key]["preview_url"], code + ".jpg")
+                self.assertEqual(names.map_name(code), row["name"]["cn"])
+
+    def test_current_season_requires_active_flag(self):
+        self.assertIsNone(gameinfo.current_season({}))
+        rows = [{"id": "old", "name": "旧幕", "current": "0"}]
+        self.assertIsNone(gameinfo.current_season({"seasons": rows}))
+        rows.append({"id": "new", "name": "新幕", "current": "1"})
+        self.assertEqual(gameinfo.current_season({"seasons": rows}), ("new", "新幕"))
+
+    def test_offline_catalog_keeps_assets_but_expires_season(self):
+        catalog = {"agents": [{"guid": "ddd5a15c", "name": {"cn": "遐思"}}],
+                   "maps": [{"mapId": "Ascent", "name": {"cn": "亚海悬城"}}],
+                   "modes": [{"id": "hurm", "name": "团队乱斗"}],
+                   "weapons": [{"guid": "weapon", "name": {"cn": "悍狼"}}],
+                   "seasons": [{"id": "act", "name": "测试幕", "current": 1}]}
+        with tempfile.TemporaryDirectory() as tmp, patch.multiple(
+            gameinfo, _data={}, _fresh_until=0, _retry_at=0,
+        ), patch.multiple(names, _agents={}, _maps={}, _modes={}):
+            path = Path(tmp) / "catalog.json"
+            path.write_text(json.dumps(catalog), encoding="utf-8")
+            os.utime(path, (1000, 1000))
+            with patch.object(gameinfo, "_cache_file", return_value=path), patch.object(
+                gameinfo.aiohttp, "ClientSession", side_effect=OSError("offline")
+            ) as network:
+                with patch.object(gameinfo.time, "time", return_value=1010):
+                    loaded = asyncio.run(gameinfo.load_gameinfo())
+                    self.assertEqual(gameinfo.current_season(loaded), ("act", "测试幕"))
+                with patch.object(gameinfo.time, "time", return_value=1001 + gameinfo._CACHE_TTL):
+                    cached = asyncio.run(gameinfo.load_gameinfo())
+                    self.assertIsNone(gameinfo.current_season(cached))
+                    self.assertEqual(gameinfo.seasons(cached), [("act", "测试幕", False)])
+                    self.assertEqual(gameinfo.weapon_meta(cached)["weapon"]["name"], "悍狼")
+                    self.assertIs(asyncio.run(gameinfo.load_gameinfo()), cached)
+                self.assertEqual(network.call_count, 2)
+
+    def test_round_list_uses_selected_role(self):
+        client = object.__new__(WegameClient)
+        rows = [{"roundNum": 1}]
+        client._post = AsyncMock(return_value={"rounds": rows})
+        self.assertEqual(asyncio.run(client.get_round_list("match", "self")), rows)
+        client._post.assert_awaited_once_with("wegame.pallas.game.ValBattle/GetRoundList", {
+            "apEventId": "match", "subject": "self", "from_src": "valorant_web",
+        })
+
     def test_agent_text_matches_sage_and_neon_icons(self):
         meta = {
             "569fdd95-4d10-43ab-ca70-79becc718b46": {"name": "贤者"},
@@ -205,6 +275,58 @@ class BattleTeamStateTest(unittest.TestCase):
                 if not any(keyword.arg == "reply_message" for keyword in node.keywords):
                     missing.append(f"{path.name}:{node.lineno}")
         self.assertEqual(missing, [])
+
+
+class CareerCommandTest(unittest.IsolatedAsyncioTestCase):
+    async def test_report_sends_one_quoted_image_with_or_without_radar(self):
+        valid = {"kda": 1.3, "acs": 151.1, "accurate_defeat_rate": 22, "round_average_hurt": 105}
+        client = Mock(spec=WegameClient)
+        client.resolve_own_subject.return_value = WegameRole(subject="self", name="演示")
+        client.get_battle_report.return_value = {"season": {"stats": {"gamenum": 8}}}
+        event = Mock()
+        event.get_user_id.return_value = "demo"
+        for case, response, has_radar in (
+            ("ok", valid, True), ("error", WegameError("HTTP 503"), False),
+            ("empty", {}, False), ("malformed", {**valid, "acs": "NaN"}, False),
+        ):
+            with self.subTest(case=case):
+                client.get_radar.side_effect = response if isinstance(response, Exception) else None
+                client.get_radar.return_value = response
+                with (
+                    patch.object(stats, "_client_or_hint", new=AsyncMock(return_value=client)),
+                    patch.object(gameinfo, "load_gameinfo", new=AsyncMock(return_value={
+                        "seasons": [{"id": "act", "current": 1, "name": "演示赛季"}],
+                    })),
+                    patch.object(stats, "fetch_images", new=AsyncMock(return_value={})),
+                    patch.object(render, "_draw_radar", wraps=render._draw_radar) as chart,
+                    patch.object(stats.report_cmd, "finish", new=AsyncMock(side_effect=FinishedException)) as finish,
+                ):
+                    with self.assertRaises(FinishedException):
+                        await stats._handle_report(event, ())
+                self.assertEqual(chart.call_count, int(has_radar))
+                finish.assert_awaited_once()
+                segment, = finish.await_args.args
+                self.assertTrue(finish.await_args.kwargs["reply_message"])
+                self.assertEqual(segment.type, "image")
+                file = segment.data["file"]
+                self.assertTrue(file.startswith("base64://"))
+                with Image.open(io.BytesIO(base64.b64decode(file[len("base64://"):]))) as card:
+                    self.assertEqual(card.format, "JPEG")
+                    card.verify()
+        self.assertEqual(client.close.await_count, 4)
+
+    async def test_weapon_command_uses_current_role_even_when_no_weapons(self):
+        client = Mock(spec=WegameClient)
+        client.resolve_own_subject.return_value = WegameRole(subject="selected-role")
+        client.get_weapons.return_value = []
+        with patch.object(stats, "_client_or_hint", new=AsyncMock(return_value=client)), patch.object(
+            stats.weapon_cmd, "finish", new=AsyncMock(side_effect=FinishedException)
+        ) as finish:
+            with self.assertRaises(FinishedException):
+                await stats._handle_weapon(Mock())
+        client.get_weapons.assert_awaited_once_with("selected-role")
+        finish.assert_awaited_once_with("没有武器击杀数据", reply_message=True)
+        client.close.assert_awaited_once()
 
 
 class ShopRenderTest(unittest.IsolatedAsyncioTestCase):

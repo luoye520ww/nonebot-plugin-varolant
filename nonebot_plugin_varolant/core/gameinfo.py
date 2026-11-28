@@ -1,3 +1,4 @@
+import asyncio
 import json
 import tempfile
 import time
@@ -8,6 +9,7 @@ import aiohttp
 from nonebot.log import logger
 
 from ..paths import cache_dir
+from . import names
 
 GAMEINFO_URL = (
     "https://jsonschema.qpic.cn/2487025e6794be31c0e2e2b2cb4f5b22/"
@@ -24,12 +26,10 @@ _WEAPON_CN = {
     "warden": "悍狼", "tacticalknife": "近战武器",
 }
 
-# CDN 失效时的兜底赛季（抓包日期 2026-08，2026赛季 第四幕）
-FALLBACK_SEASON_ID = "4f0864e2-40af-28a4-de2c-0e9e64e75f23"
-FALLBACK_SEASON_NAME = "2026赛季 第四幕"
-
 _data: Dict[str, Any] = {}
-_loaded_ts: float = 0.0
+_retry_at: float = 0.0
+_fresh_until: float = 0.0
+_lock = asyncio.Lock()
 
 
 def _cache_file() -> Path:
@@ -41,40 +41,67 @@ def _cache_file() -> Path:
         return path / "wegame_gameinfo.json"
 
 
+def _valid_catalog(data: Any) -> bool:
+    if not isinstance(data, dict):
+        return False
+    fields = {"agents": ("name", "alias"), "maps": ("name",), "weapons": ("name", "type"),
+              "modes": (), "seasons": ()}
+    for key, nested in fields.items():
+        rows = data.get(key)
+        if not isinstance(rows, list) or not rows or not all(isinstance(row, dict) for row in rows):
+            return False
+        if any(row.get(f) is not None and not isinstance(row[f], dict)
+               for row in rows for f in nested):
+            return False
+    return True
+
+
+
+def _use_catalog(data: Dict[str, Any], retry_at: float, fresh_until: float) -> Dict[str, Any]:
+    global _data, _retry_at, _fresh_until
+    names.update_catalog(agent_meta(data), map_meta(data), data.get("modes", []))
+    _data, _retry_at, _fresh_until = data, retry_at, fresh_until
+    return data
+
+
 async def load_gameinfo(force: bool = False) -> Dict[str, Any]:
-    """加载 gameInfo（内存缓存 → 网络 → 磁盘缓存）。"""
-    global _data, _loaded_ts
-    if not force and _data and time.time() - _loaded_ts < _CACHE_TTL:
-        return _data
-
-    fp = _cache_file()
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(GAMEINFO_URL,
-                                   timeout=aiohttp.ClientTimeout(total=10)) as resp:
-                if resp.status == 200:
-                    data = json.loads((await resp.read()).decode("utf-8", "replace"))
-                    if isinstance(data, dict) and data.get("seasons"):
-                        _data, _loaded_ts = data, time.time()
-                        try:
-                            fp.parent.mkdir(parents=True, exist_ok=True)
-                            fp.write_text(json.dumps(data, ensure_ascii=False),
-                                          encoding="utf-8")
-                        except OSError as e:
-                            logger.warning(f"gameInfo 写缓存失败: {e}")
-                        return _data
-    except Exception as e:
-        logger.warning(f"拉取 gameInfo 失败: {e}")
-
-    if fp.exists():
+    async with _lock:
+        if not force and time.time() < _retry_at:
+            return _data
+        fp = _cache_file()
         try:
-            saved = json.loads(fp.read_text(encoding="utf-8"))
-            if isinstance(saved, dict) and saved.get("seasons"):
-                _data, _loaded_ts = saved, time.time()
-                return _data
+            async with aiohttp.ClientSession() as session:
+                async with session.get(GAMEINFO_URL, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                    resp.raise_for_status()
+                    data = json.loads((await resp.read()).decode("utf-8", "replace"))
+            if not _valid_catalog(data):
+                raise ValueError("缺少国服资源表")
+            valid_until = time.time() + _CACHE_TTL
+            data = _use_catalog(data, valid_until, valid_until)
+            try:
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                fp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            except OSError as e:
+                logger.warning(f"gameInfo 写缓存失败: {e}")
+            return data
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError) as e:
+            logger.warning(f"拉取 gameInfo 失败: {e}")
+
+        now = time.time()
+        saved, valid_until = _data, _fresh_until
+        try:
+            disk = json.loads(fp.read_text(encoding="utf-8"))
+            disk_until = fp.stat().st_mtime + _CACHE_TTL
+            if _valid_catalog(disk) and (not saved or disk_until >= valid_until):
+                saved, valid_until = disk, disk_until
+        except FileNotFoundError:
+            pass
         except (OSError, ValueError) as e:
             logger.warning(f"gameInfo 读缓存失败: {e}")
-    return _data or {}
+        if saved and now >= valid_until:
+            saved = {**saved, "seasons": [{**row, "current": 0} for row in saved["seasons"]]}
+        retry = min(now + 300, valid_until) if now < valid_until else now + 300
+        return _use_catalog(saved, retry, valid_until)
 
 
 def seasons(data: Dict[str, Any]) -> List[Tuple[str, str, bool]]:
@@ -83,26 +110,13 @@ def seasons(data: Dict[str, Any]) -> List[Tuple[str, str, bool]]:
     for s in data.get("seasons") or []:
         sid = str(s.get("id") or "")
         if sid:
-            out.append((sid, str(s.get("name") or sid), bool(s.get("current"))))
+            active = str(s.get("current")).strip().lower() in {"true", "1"}
+            out.append((sid, str(s.get("name") or sid), active))
     return out
 
 
-def current_season(data: Dict[str, Any]) -> Tuple[str, str]:
-    for sid, name, is_cur in seasons(data):
-        if is_cur:
-            return sid, name
-    all_seasons = seasons(data)
-    if all_seasons:
-        return all_seasons[0][0], all_seasons[0][1]
-    return FALLBACK_SEASON_ID, FALLBACK_SEASON_NAME
-
-
-def _norm_map_key(map_id: str) -> str:
-    m = (map_id or "").strip().lower()
-    if not m.startswith("/game/maps/"):
-        return ""
-    parts = m.split("/")
-    return f"/game/maps/{parts[3]}/{parts[3]}" if len(parts) > 3 else ""
+def current_season(data: Dict[str, Any]) -> Optional[Tuple[str, str]]:
+    return next(((sid, name) for sid, name, active in seasons(data) if active), None)
 
 
 def agent_meta(data: Dict[str, Any]) -> Dict[str, Dict[str, str]]:
@@ -128,7 +142,7 @@ def map_meta(data: Dict[str, Any]) -> Dict[str, Dict[str, str]]:
     """归一化 mapId → {name, preview_url}（覆盖天枢云阙/盐海矿镇等新图）。"""
     out: Dict[str, Dict[str, str]] = {}
     for m in data.get("maps") or []:
-        key = _norm_map_key(str(m.get("mapId") or ""))
+        key = names.normalize_map_key(str(m.get("mapId") or ""))
         if not key:
             continue
         name = m.get("name") or {}
@@ -214,28 +228,3 @@ def lookup_by_name(
         if alias_cn and alias_cn.lower() == q_l:
             return m
     return {}
-
-
-async def resolve_season(client=None) -> Tuple[str, str]:
-    """解析当前赛季 (sid, 名称)：CDN → 最近一场对局详情 → 兜底常量。"""
-    data = await load_gameinfo()
-    sid, name = current_season(data)
-    if sid:
-        return sid, name
-    if client is not None:
-        try:
-            me = await client.resolve_own_subject()
-            rows = await client.get_recent_battles(me.subject, size=1)
-            if rows:
-                row = rows[0]
-                event_id = (row.get("apEventId") or row.get("ap_event_id")
-                            if isinstance(row, dict) else row.event_id)
-                detail = await client.get_battle_detail(str(event_id or ""))
-                view = (detail.get("battle_detail") or {}).get("playerGameView") or {}
-                sid2 = str(view.get("seasonId") or "")
-                if sid2:
-                    return sid2, "当前赛季"
-        except Exception as e:
-            # 鉴权类错误由上层调用方统一处理，这里只兜底解析失败
-            logger.warning(f"从对局详情解析赛季失败: {e}")
-    return FALLBACK_SEASON_ID, FALLBACK_SEASON_NAME

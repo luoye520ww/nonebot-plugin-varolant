@@ -6,6 +6,8 @@ import os
 import re
 import shutil
 from datetime import datetime
+from functools import lru_cache
+from threading import get_ident
 from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
@@ -22,7 +24,20 @@ FONT_SIZE = 36
 MERGE_GAP = 20
 
 
+_render_slots = asyncio.Semaphore(2)
+
+
+async def render_card(builder, *args, **kwargs) -> bytes:
+    async with _render_slots:
+        return await asyncio.to_thread(builder, *args, **kwargs)
+
+
 def _load_font(size: int) -> ImageFont.FreeTypeFont:
+    return _thread_font(get_ident(), size)
+
+
+@lru_cache(maxsize=96)
+def _thread_font(worker: int, size: int) -> ImageFont.FreeTypeFont:
     try:
         return ImageFont.truetype(str(FONT_PATH), size)
     except (IOError, OSError):
@@ -194,12 +209,12 @@ async def build_shop_image(
     return image_bytes
 
 _BG = (15, 25, 35)
-_CARD = (255, 255, 255)
+_CARD = (247, 247, 242)
 _TITLE = (31, 41, 55)
 _TEXT = (55, 65, 81)
 _MUTED = (107, 114, 128)
-_ACCENT = (70, 95, 255)
-_ACCENT_SOFT = (232, 236, 255)
+_ACCENT = (161, 47, 65)
+_ACCENT_SOFT = (250, 232, 228)
 _LINE = (229, 231, 235)
 
 
@@ -212,6 +227,22 @@ def _rounded_card(
     draw.rounded_rectangle(xy, radius=radius, fill=fill)
 
 
+def _banner(draw, box, title, tag, font) -> None:
+    x, y, right, bottom = box
+    mid = (y + bottom) // 2
+    draw.rounded_rectangle(box, radius=12, fill=(33, 48, 60), outline=(72, 89, 99))
+    draw.polygon(((x + 3, y + 15), (x + 9, y + 9), (x + 9, bottom - 16),
+                  (x + 3, bottom - 10)), fill=(255, 70, 85))
+    small = _load_font(19)
+    label = _truncate_text(draw, tag, small, (right - x) // 3)
+    split = right - 32 - _text_w(draw, label, small) - 18
+    draw.line((split + 4, mid - 12, split - 4, mid + 12), fill=(255, 85, 99), width=3)
+    draw.text((right - 22, mid), label, anchor="rm", fill=(227, 234, 231), font=small)
+    text = _truncate_text(draw, title, font, split - x - 52)
+    draw.text((x + 25, mid), text, anchor="lm", fill=(255, 252, 245), font=font)
+
+
+@lru_cache(maxsize=4)
 def build_help_image(default_login_mode: str, monitor_time: str, timezone: str) -> bytes:
     """生成帮助页图片（所有命令一览）。返回 JPG 字节流。
 
@@ -268,10 +299,10 @@ def build_help_image(default_login_mode: str, monitor_time: str, timezone: str) 
                 ("瓦 查战绩 昵称#ID", "查近期同局玩家（按 Subject 定位）"),
                 ("瓦 队友", "优先查当前对局；展示双方 10 人单场详情"),
                 ("瓦 战报", "当前赛季 KDA/胜率/ACS/精准击败 + 常用特工"),
-                ("瓦 地图", "近期 50 场每图胜率/KDA/ACS与常用特工"),
-                ("瓦 英雄池", "近期 50 场特工聚合 TOP8"),
-                ("瓦 开黑", "基于近期对局的开黑队友排行"),
-                ("瓦 击杀", "总赛季各武器击杀/场均/爆头率/最远击杀/伤害"),
+                ("瓦 地图", "按赛季查看地图胜率、KDA、ACS 与常用特工"),
+                ("瓦 英雄池", "按出场次数展示常用特工 TOP8"),
+                ("瓦 开黑", "当前赛季的组队队友排行"),
+                ("瓦 击杀 / 瓦武器", "总赛季各武器击杀/场均/爆头率/最远击杀/伤害"),
             ],
         ),
         (
@@ -344,17 +375,8 @@ def build_help_image(default_login_mode: str, monitor_time: str, timezone: str) 
     img = PILImage.new("RGB", (width, height), _BG)
     draw = ImageDraw.Draw(img)
 
-    draw.rounded_rectangle(
-        (margin, banner_top, width - margin, banner_top + banner_h),
-        radius=20,
-        fill=_ACCENT,
-    )
-    draw.text(
-        (margin + 28, banner_top + 16),
-        "国服无畏契约BOT助手",
-        fill=(255, 255, 255),
-        font=title_font,
-    )
+    _banner(draw, (margin, banner_top, width - margin, banner_top + banner_h),
+            "国服无畏契约BOT助手", "指令手册", title_font)
 
     def draw_column(x: int, sections) -> None:
         y = header_h
@@ -402,15 +424,13 @@ def build_help_image(default_login_mode: str, monitor_time: str, timezone: str) 
     draw.text(
         ((width - f_w) // 2, height - footer_h + 20),
         footer_text,
-        fill=_MUTED,
+        fill=(172, 186, 196),
         font=f_font,
     )
 
     buffer = io.BytesIO()
     img.save(buffer, format="JPEG", quality=90)
     return buffer.getvalue()
-
-from datetime import datetime  # noqa: E402
 
 from . import names  # noqa: E402
 from .mval import MatchRow, PlayerBrief  # noqa: E402
@@ -457,9 +477,9 @@ def _last_rank(rows: List[MatchRow]) -> Optional[int]:
 
 
 def _draw_tip(draw: ImageDraw.ImageDraw, width: int, y: int, text: str,
-              font: ImageFont.FreeTypeFont) -> None:
+              font: ImageFont.FreeTypeFont, color=_MUTED) -> None:
     bbox = draw.textbbox((0, 0), text, font=font)
-    draw.text(((width - (bbox[2] - bbox[0])) // 2, y), text, fill=_MUTED, font=font)
+    draw.text(((width - (bbox[2] - bbox[0])) // 2, y), text, fill=color, font=font)
 
 
 def build_stats_image(player: PlayerBrief, rows: List[MatchRow],
@@ -483,17 +503,8 @@ def build_stats_image(player: PlayerBrief, rows: List[MatchRow],
     tiny_font = _load_font(17)
     _draw_edge_decor(draw, width, top, height - footer_h + 6)
 
-    draw.rounded_rectangle((margin, top, width - margin, top + 62),
-                           radius=16, fill=_ACCENT)
-    label = "近期战绩"
-    label_w = _text_w(draw, label, small_font)
-    player_text = _truncate_text(
-        draw, player.display, title_font, width - margin * 2 - label_w - 84
-    )
-    draw.text((margin + 24, top + 12), player_text,
-              fill=(255, 255, 255), font=title_font)
-    draw.text((width - margin - 24 - label_w, top + 20), label,
-              fill=(224, 229, 255), font=small_font)
+    _banner(draw, (margin, top, width - margin, top + 62),
+            player.display, f"近期战绩  /  {len(rows)} 场", title_font)
     summary_y = top + 72
     _rounded_card(draw, (margin, summary_y, width - margin, top + header_h), radius=14)
     tier = _last_rank(rows)
@@ -579,7 +590,7 @@ def build_stats_image(player: PlayerBrief, rows: List[MatchRow],
                   fill=_TITLE, font=main_font)
         score_label = (
             f"得分 {r.acs:.0f}"
-            if r.mode_key.lower() in _NO_ACS_MODES else f"ACS {r.acs:.0f}"
+            if r.mode_key.lower() in _NO_ACS_MODES else f"ACS {r.acs:.1f}"
         )
         detail_parts = [r.agent_name or names.agent_name(r.agent_id), score_label]
         if r.is_match_mvp:
@@ -601,7 +612,7 @@ def build_stats_image(player: PlayerBrief, rows: List[MatchRow],
         y += row_h + gap
 
     _draw_tip(draw, width, height - footer_h + 12,
-              "国服无畏契约数据卡 · 仅展示接口返回资料", small_font)
+              "国服无畏契约数据卡 · 仅展示接口返回资料", small_font, color=(172, 186, 196))
     buffer = io.BytesIO()
     img.save(buffer, format="JPEG", quality=90)
     return buffer.getvalue()
@@ -642,7 +653,7 @@ def build_teammates_image(
 
     for player, rows in entries:
         _rounded_card(draw, (margin, y, width - margin, y + row_h), radius=14)
-        last_agent = rows[0].agent_name if rows else ""
+        last_agent = (rows[0].agent_name or names.agent_name(rows[0].agent_id)) if rows else ""
         icon_path = (agent_icons or {}).get(last_agent)
         ax, ay = margin + 18, y + 16
         if icon_path:
@@ -680,7 +691,7 @@ def build_teammates_image(
                   fill=_GOLD if rows else _MUTED, font=small_font)
         y += row_h + gap
 
-    _draw_tip(draw, width, height - footer_h + 16, "国服无畏契约数据卡 · 仅展示接口返回资料", small_font)
+    _draw_tip(draw, width, height - footer_h + 16, "国服无畏契约数据卡 · 仅展示接口返回资料", small_font, color=(172, 186, 196))
     buffer = io.BytesIO()
     img.save(buffer, format="JPEG", quality=90)
     return buffer.getvalue()
@@ -694,19 +705,6 @@ def _hex_rgb(s: str, default: Tuple[int, int, int] = _ACCENT) -> Tuple[int, int,
         except ValueError:
             pass
     return default
-
-
-def _norm_map_key(map_id: str) -> str:
-    """'/Game/Maps/Ascent/Ascent' 或 'ascent' → '/game/maps/ascent/ascent'。"""
-    m = (map_id or "").strip().lower()
-    if not m:
-        return ""
-    if m.startswith("/game/maps/"):
-        parts = m.split("/")
-        return f"/game/maps/{parts[3]}/{parts[3]}" if len(parts) > 3 else ""
-    if "/" not in m:
-        return f"/game/maps/{m}/{m}"
-    return ""
 
 
 def _blend(fg: Tuple[int, int, int], bg: Tuple[int, int, int], t: float) -> Tuple[int, int, int]:
@@ -1039,17 +1037,18 @@ def build_report_image(player: PlayerBrief,
     ]
     _RADAR_SCALES = {"kda": 2.0, "head_shot_rate": 0.4, "acs": 300.0, "damage_avg": 200.0}
     radar_dims: List[Tuple[str, str, float]] = []
-    for label, key in radar_map:
-        v = float(radar.get(key) or 0.0)
-        scale = _RADAR_SCALES.get(key, 1.0) or 1.0
-        pct_val = v * 100 if key == "head_shot_rate" else v
-        txt = f"{pct_val:.1f}%" if key == "head_shot_rate" else f"{pct_val:.2f}" if key == "kda" else f"{pct_val:.0f}"
-        radar_dims.append((label, txt, min(max(v / scale, 0.06), 1.0)))
-    if any(d[2] > 0 for d in radar_dims):
+    if all(key in radar for _, key in radar_map):
+        for label, key in radar_map:
+            v = float(radar[key])
+            scale = _RADAR_SCALES.get(key, 1.0) or 1.0
+            pct_val = v * 100 if key == "head_shot_rate" else v
+            txt = f"{pct_val:.1f}%" if key == "head_shot_rate" else f"{pct_val:.2f}" if key == "kda" else f"{pct_val:.0f}"
+            radar_dims.append((label, txt, min(max(v / scale, 0.0), 1.0)))
         _draw_radar(img, radar_cx, radar_cy, 90, radar_dims,
                     x_bounds=(margin + 10, hl_x - 14))
     else:
-        _draw_tip(draw, margin + 210, radar_cy - 14, "本赛季雷达数据不足", small_font)
+        draw.text((radar_cx, radar_cy), "本赛季雷达数据暂不可用",
+                  fill=_MUTED, font=small_font, anchor="mm")
 
     draw.text((hl_x, y + 26), "赛季亮点", fill=_TITLE, font=main_font)
     hours = float(season.get("time_hours") or 0)
@@ -1098,7 +1097,7 @@ def build_report_image(player: PlayerBrief,
                       fill=_GOLD, font=small_font)
             ay += agent_row_h
 
-    _draw_tip(draw, width, height - footer_h + 16, "国服无畏契约数据卡 · 仅展示接口返回资料", small_font)
+    _draw_tip(draw, width, height - footer_h + 16, "国服无畏契约数据卡 · 仅展示接口返回资料", small_font, color=(172, 186, 196))
     buffer = io.BytesIO()
     img.save(buffer, format="JPEG", quality=90)
     return buffer.getvalue()
@@ -1154,7 +1153,7 @@ def build_map_image(player: PlayerBrief, season_name: str,
               f"共 {total_g} 场 · 胜 {total_w} · 覆盖 {len(rows)} 张地图",
               fill=_MUTED, font=small_font)
     if best is not None:
-        binfo = meta_maps.get(_norm_map_key(str(best.get("id") or "")), {})
+        binfo = meta_maps.get(names.normalize_map_key(str(best.get("id") or "")), {})
         bn = (
             best.get("name")
             or binfo.get("name")
@@ -1168,7 +1167,7 @@ def build_map_image(player: PlayerBrief, season_name: str,
 
     for m in rows:
         mid = str(m.get("id") or "")
-        info = meta_maps.get(_norm_map_key(mid), {})
+        info = meta_maps.get(names.normalize_map_key(mid), {})
         preview = imgs.get(str(m.get("preview_url") or "")
                            or info.get("preview_url", "") or "")
         mname = (
@@ -1257,7 +1256,7 @@ def build_map_image(player: PlayerBrief, season_name: str,
                       fill=_MUTED, font=tiny_font)
         y += row_h + 10
 
-    _draw_tip(draw, width, height - footer_h + 16, "国服无畏契约数据卡 · 仅展示接口返回资料", small_font)
+    _draw_tip(draw, width, height - footer_h + 16, "国服无畏契约数据卡 · 仅展示接口返回资料", small_font, color=(172, 186, 196))
     buffer = io.BytesIO()
     img.save(buffer, format="JPEG", quality=90)
     return buffer.getvalue()
@@ -1266,11 +1265,7 @@ def build_map_image(player: PlayerBrief, season_name: str,
 def build_champions_image(player: PlayerBrief, heroes: List[Dict[str, Any]],
                           meta_agents: Dict[str, Dict[str, str]],
                           imgs: Dict[str, str]) -> bytes:
-    """英雄池卡片：近期 50 场特工聚合 TOP8。
-
-    heroes 为 record/list 按 hero_name 聚合后的列表
-    （每项 {name, games, wins, win_rate, kda, acs, color, avatar_url}）。
-    """
+    """按 WeGame 返回的特工出场次数展示前八名。"""
     width = _CARD_W
     margin = _MARGIN
     gap = 16
@@ -1293,7 +1288,7 @@ def build_champions_image(player: PlayerBrief, heroes: List[Dict[str, Any]],
     tiny_font = _load_font(21)
 
     draw.rounded_rectangle((margin, 34, width - margin, 34 + 64), radius=16, fill=_ACCENT)
-    banner = "英雄池 · 近期 50 场"
+    banner = "英雄池 · 常用特工"
     bb = draw.textbbox((0, 0), banner, font=title_font)
     draw.text(((width - (bb[2] - bb[0])) // 2, 34 + (64 - (bb[3] - bb[1])) // 2 - bb[1]),
               banner, fill=(255, 255, 255), font=title_font)
@@ -1304,7 +1299,7 @@ def build_champions_image(player: PlayerBrief, heroes: List[Dict[str, Any]],
               _truncate_text(draw, player.display, main_font, width - margin * 2 - 60),
               fill=_TITLE, font=main_font)
     draw.text((margin + 30, y + 22 + 40),
-              f"使用过 {len(heroes)} 名特工 · 累计 {total_games} 场（近期 50 场聚合）",
+              f"使用过 {len(heroes)} 名特工 · 累计 {total_games} 场",
               fill=_MUTED, font=small_font)
     y += header_h + gap
 
@@ -1342,7 +1337,7 @@ def build_champions_image(player: PlayerBrief, heroes: List[Dict[str, Any]],
                   color=_blend(color, (255, 255, 255), 0.55))
         y += row_h + 10
 
-    _draw_tip(draw, width, height - footer_h + 16, "国服无畏契约数据卡 · 仅展示接口返回资料", small_font)
+    _draw_tip(draw, width, height - footer_h + 16, "国服无畏契约数据卡 · 仅展示接口返回资料", small_font, color=(172, 186, 196))
     buffer = io.BytesIO()
     img.save(buffer, format="JPEG", quality=90)
     return buffer.getvalue()
@@ -1352,7 +1347,7 @@ def build_friends_image(player: PlayerBrief, friends: List[Dict[str, Any]]) -> b
     """开黑队友卡片：按开黑场次排序，显示胜率/ACS/同游时长/净胜贡献。
 
     friends 每项 {nickname, battle_count, win_count, win_rate, avg_acs,
-    total_secs, score, tier}，由 matchers 聚合自 mval scoreboard。
+    total_secs, score, tier}，来自 WeGame 的赛季组队统计。
     """
     width = _CARD_W
     margin = _MARGIN
@@ -1381,7 +1376,7 @@ def build_friends_image(player: PlayerBrief, friends: List[Dict[str, Any]]) -> b
     tiny_font = _load_font(21)
 
     draw.rounded_rectangle((margin, 34, width - margin, 34 + 64), radius=16, fill=_ACCENT)
-    banner = "开黑队友 · 近期对局聚合"
+    banner = "开黑队友 · 当前赛季"
     bb = draw.textbbox((0, 0), banner, font=title_font)
     draw.text(((width - (bb[2] - bb[0])) // 2, 34 + (64 - (bb[3] - bb[1])) // 2 - bb[1]),
               banner, fill=(255, 255, 255), font=title_font)
@@ -1466,7 +1461,7 @@ def build_friends_image(player: PlayerBrief, friends: List[Dict[str, Any]]) -> b
                    tiny_font, chip_fg, chip_bg, h=32)
         y += row_h + 10
 
-    _draw_tip(draw, width, height - footer_h + 16, "国服无畏契约数据卡 · 仅展示接口返回资料", small_font)
+    _draw_tip(draw, width, height - footer_h + 16, "国服无畏契约数据卡 · 仅展示接口返回资料", small_font, color=(172, 186, 196))
     buffer = io.BytesIO()
     img.save(buffer, format="JPEG", quality=90)
     return buffer.getvalue()
@@ -1476,9 +1471,9 @@ def _draw_edge_decor(
     draw: ImageDraw.ImageDraw, width: int, top: int, bottom: int,
 ) -> None:
     """在计分板侧边留白中绘制低对比度战术导轨。"""
-    rail = (213, 220, 246)
-    shard = (188, 199, 250)
-    accent = (111, 130, 244)
+    rail = (58, 74, 84)
+    shard = (76, 92, 97)
+    accent = (215, 91, 97)
     left, right = 9, width - 10
     draw.line((left, top + 18, left, bottom - 18), fill=rail, width=2)
     draw.line((right, top + 18, right, bottom - 18), fill=rail, width=2)
@@ -1686,14 +1681,9 @@ def build_battle_detail_image(
     tiny_font = _load_font(16)
     _draw_edge_decor(draw, width, top, height - footer_h + 6)
 
-    draw.rounded_rectangle((margin, top, width - margin, top + banner_h),
-                           radius=16, fill=_ACCENT)
     detail_label = "双方 10 人单场详情" if len(players) == 10 else f"双方详情 {len(players)}/10"
-    title = ("对局中" if live else "最近一局") + " · " + detail_label
-    bb = draw.textbbox((0, 0), title, font=title_font)
-    draw.text(((width - (bb[2] - bb[0])) // 2,
-               top + (banner_h - (bb[3] - bb[1])) // 2 - bb[1]),
-              title, fill=(255, 255, 255), font=title_font)
+    _banner(draw, (margin, top, width - margin, top + banner_h), detail_label,
+            "对局中" if live else "最近一局", title_font)
     y = top + banner_h + gap
 
     _rounded_card(draw, (margin, y, width - margin, y + summary_h), radius=14)
@@ -1705,7 +1695,7 @@ def build_battle_detail_image(
     )
     left_rounds = team_scores.get(team_order[0], 0) if team_order else 0
     right_rounds = team_scores.get(team_order[1], 0) if len(team_order) > 1 else 0
-    draw.text((margin + 22, y + 12), f"{mode_text}  ·  {map_text}",
+    draw.text((margin + 22, y + 12), _truncate_text(draw, f"{mode_text}  ·  {map_text}", main_font, 248),
               fill=_TITLE, font=main_font)
     status_text = "数据已同步" if not live else "进行中数据，以接口当前返回为准"
     draw.text((margin + 22, y + 42),
@@ -1778,7 +1768,7 @@ def build_battle_detail_image(
             team_label = "胜方" if won else "败方"
         draw.text((margin + 18, y + 8), f"{team_label} · {side}", fill=color, font=main_font)
         for x, text_value in headers:
-            draw.text((x, y + 12), text_value, fill=color, font=tiny_font)
+            draw.text((x, y + team_head_h // 2), text_value, fill=color, font=tiny_font, anchor="mm")
         y += team_head_h
 
         body_top = y
@@ -1789,7 +1779,7 @@ def build_battle_detail_image(
             is_me = str(p.get("subject") or "") == my_subject
             if is_me:
                 draw.rounded_rectangle((margin + 6, y + 3, width - margin, y + row_h - 3),
-                                       radius=8, fill=(239, 243, 255))
+                                       radius=8, fill=(249, 235, 227))
             if member_index:
                 draw.line((margin + 76, y, width - margin - 18, y),
                           fill=(232, 236, 243), width=1)
@@ -1828,19 +1818,19 @@ def build_battle_detail_image(
             hs = head / shots * 100 if shots else 0
             adr = float(p.get("totalDamage") or 0) / rounds_p if rounds_p else None
             values = [(570, f"{kills}/{deaths}/{assists}"),
-                      (700, f"{acs:.0f}" if acs is not None else "—"),
+                      (700, f"{acs:.1f}" if acs is not None else "—"),
                       (788, f"{hs:.1f}%"),
                       (880, f"{adr:.0f}" if adr is not None else "—"),
                       (1010, str(_int_render(p.get("firstKillCount"))))]
             for x, text_value in values:
-                draw.text((x, y + 23), text_value, fill=_TITLE, font=small_font)
+                draw.text((x, y + row_h // 2), text_value, fill=_TITLE, font=small_font, anchor="mm")
             y += row_h
 
         if team_index < len(team_order) - 1:
             y += team_gap
 
     _draw_tip(draw, width, height - footer_h + 12,
-              "国服无畏契约数据卡 · 仅展示接口返回资料", small_font)
+              "国服无畏契约数据卡 · 仅展示接口返回资料", small_font, color=(172, 186, 196))
     buffer = io.BytesIO()
     img.save(buffer, format="JPEG", quality=91)
     return buffer.getvalue()
@@ -1856,7 +1846,7 @@ def _int_render(value: Any) -> int:
 def build_weapon_image(player: PlayerBrief, weapons: List[Dict[str, Any]]) -> bytes:
     """绘制武器击杀、场均击杀、爆头率、最远击杀和总伤害。"""
     rows = sorted(weapons, key=lambda w: _int_render(w.get("kill")), reverse=True)
-    rows = [w for w in rows if _int_render(w.get("kill")) > 0][:14]
+    rows = [w for w in rows if _int_render(w.get("kill")) > 0]
     width, margin, row_h, gap, footer_h = 1060, 40, 74, 10, 64
     header_h = 150
     height = header_h + gap + max(len(rows), 1) * (row_h + gap) + footer_h - gap
@@ -1866,11 +1856,8 @@ def build_weapon_image(player: PlayerBrief, weapons: List[Dict[str, Any]]) -> by
     title_font = _load_font(38); main_font = _load_font(25)
     small_font = _load_font(21); tiny_font = _load_font(18)
 
-    draw.rounded_rectangle((margin, 34, width - margin, 98), radius=16, fill=_ACCENT)
-    title = "武器击杀 · 总赛季"
-    bb = draw.textbbox((0, 0), title, font=title_font)
-    draw.text(((width - (bb[2] - bb[0])) // 2, 48), title,
-              fill=(255, 255, 255), font=title_font)
+    _banner(draw, (margin, 34, width - margin, 98), "武器击杀 · 总赛季",
+            f"{len(rows)} 种武器有击杀", title_font)
     draw.text((margin + 22, 112),
               _truncate_text(draw, player.display, main_font, 350),
               fill=(230, 235, 241), font=main_font)
@@ -1912,7 +1899,7 @@ def build_weapon_image(player: PlayerBrief, weapons: List[Dict[str, Any]]) -> by
                       font=small_font, anchor="mm")
         y += row_h + gap
     _draw_tip(draw, width, height - footer_h + 16,
-              "国服无畏契约数据卡 · 仅展示接口返回资料", small_font)
+              "国服无畏契约数据卡 · 仅展示接口返回资料", small_font, color=(172, 186, 196))
     buffer = io.BytesIO()
     img.save(buffer, format="JPEG", quality=91)
     return buffer.getvalue()

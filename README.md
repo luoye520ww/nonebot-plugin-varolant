@@ -26,6 +26,7 @@ _面向 QQ 群的 NoneBot2 无畏契约助手_
 - 监控指定皮肤，上架后定时私聊提醒
 - 查询近期战绩、当前/最近单场双方 10 人、赛季战报、地图、英雄池、开黑和武器击杀
 - Pillow 绘制中文卡片，使用腾讯资源接口补齐特工头像、地图预览与武器素材，资源获取失败时自动降级
+- 战绩卡按腾讯国服资源表更新特工、武器、地图和模式；默认赛季取接口标记的当前幕次。断网时仍可使用已缓存的资源，过期缓存不会当作当前赛季查询。
 - 群聊默认关闭，由群主、管理员或超级用户按群启用
 
 > [!IMPORTANT]
@@ -38,28 +39,28 @@ _面向 QQ 群的 NoneBot2 无畏契约助手_
 <details>
 <summary>查看帮助图</summary>
 
-![帮助图](https://raw.githubusercontent.com/luoye520ww/nonebot-plugin-varolant/main/docs/images/help.jpg)
+![帮助图](https://raw.githubusercontent.com/luoye520ww/nonebot-plugin-varolant/main/docs/images/help.jpg?v=20261128)
 
 </details>
 
 <details>
 <summary>查看双方 10 人单场详情</summary>
 
-![双方 10 人详情](https://raw.githubusercontent.com/luoye520ww/nonebot-plugin-varolant/main/docs/images/battle-detail.jpg?v=20260929)
+![双方 10 人详情](https://raw.githubusercontent.com/luoye520ww/nonebot-plugin-varolant/main/docs/images/battle-detail.jpg?v=20261128)
 
 </details>
 
 <details>
 <summary>查看武器击杀卡片</summary>
 
-![武器击杀](https://raw.githubusercontent.com/luoye520ww/nonebot-plugin-varolant/main/docs/images/weapons.jpg?v=20260929)
+![武器击杀](https://raw.githubusercontent.com/luoye520ww/nonebot-plugin-varolant/main/docs/images/weapons.jpg?v=20261128)
 
 </details>
 
 <details>
 <summary>查看近期战绩卡片</summary>
 
-![近期战绩](https://raw.githubusercontent.com/luoye520ww/nonebot-plugin-varolant/main/docs/images/stats.jpg?v=20260929)
+![近期战绩](https://raw.githubusercontent.com/luoye520ww/nonebot-plugin-varolant/main/docs/images/stats.jpg?v=20261128)
 
 </details>
 
@@ -147,10 +148,10 @@ pip install -e .
 | `瓦 查战绩 <昵称#ID>` | 从本人近期 10 局双方名单定位；完整历史受限时展示可访问的共同对局 |
 | `瓦 队友` / `瓦 队友战绩` | 优先获取当前对局，展示双方 10 人、逐回合结果、换边、对局时间与单场数据；未识别到则展示最近一局 |
 | `瓦 战报` | 当前赛季 KDA、胜率、ACS、KAST 和常用特工 |
-| `瓦 地图` | 近期 50 场地图胜率、KDA、ACS 和常用特工 |
-| `瓦 英雄池` / `瓦 英雄` | 近期 50 场特工聚合 TOP8 |
-| `瓦 开黑` | 近期组队队友排行 |
-| `瓦 击杀` | 总赛季各武器击杀、场均击杀、爆头率、最远击杀与总伤害 |
+| `瓦 地图` | 按赛季查看地图胜率、KDA、ACS 和常用特工 |
+| `瓦 英雄池` / `瓦 英雄` | 按出场次数展示常用特工 TOP8 |
+| `瓦 开黑` | 当前赛季组队队友排行 |
+| `瓦 击杀` / `瓦武器` | 总赛季各武器击杀、场均击杀、爆头率、最远击杀与总伤害 |
 
 ### QQ 群开关
 

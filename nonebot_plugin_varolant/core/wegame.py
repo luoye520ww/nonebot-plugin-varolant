@@ -348,9 +348,10 @@ class WegameClient:
             body["subject"] = subject
         return await self._post("wegame.pallas.game.ValBattle/GetBattleDetail", body)
 
-    async def get_round_list(self, event_id: str) -> List[Dict[str, Any]]:
+    async def get_round_list(self, event_id: str, subject: str) -> List[Dict[str, Any]]:
         data = await self._post("wegame.pallas.game.ValBattle/GetRoundList", {
             "apEventId": event_id,
+            "subject": subject,
             "from_src": "valorant_web",
         })
         rows = data.get("rounds") or []
@@ -365,7 +366,7 @@ class WegameClient:
 
     async def get_radar(self, sid: str, subject: str,
                         queue_id: str = "255") -> Dict[str, Any]:
-        return await self._post("wegame.pallas.game.ValBattle/GetRadarInfo", {
+        return await self._post("wegame.web.val.ValCareerData/GetRadarInfo", {
             "target_subject": subject, "sid": sid, "queue_id": queue_id,
         })
 
@@ -390,10 +391,12 @@ class WegameClient:
         rows = data.get("friends_battle_stats") or []
         return rows if isinstance(rows, list) else []
 
-    async def get_weapons(self) -> List[Dict[str, Any]]:
-        data = await self._post("wegame.pallas.game.ValBattle/GetWeapon")
-        rows = data.get("weapons") or []
-        return rows if isinstance(rows, list) else []
+    async def get_weapons(self, subject: str) -> List[Dict[str, Any]]:
+        data = await self._post("wegame.pallas.game.ValBattle/GetWeapon", {"subject": subject})
+        rows = data.get("weapons")
+        if not isinstance(rows, list):
+            return []
+        return [row for row in rows if isinstance(row, dict) and row.get("type") == "Weapon"]
 
     async def get_my_room(self) -> Dict[str, Any]:
         data = await self._post("wegame.pallas.val.ValTeamUp/GetMyRoom")
@@ -402,9 +405,6 @@ class WegameClient:
 
     async def get_user_game_info(self) -> Dict[str, Any]:
         return await self._post("wegame.pallas.val.ValTeamUp/GetUserGameInfo")
-
-    async def get_match_info(self) -> Dict[str, Any]:
-        return await self._post("wegame.pallas.game.ValAssist/GetMatchInfo")
 
     async def find_live_event_id(self) -> str:
         """尽力从房间/助手接口找当前对局事件 ID；字段变化时递归兼容。"""
@@ -425,7 +425,7 @@ class WegameClient:
                         return found
             return ""
 
-        for getter in (self.get_match_info, self.get_user_game_info, self.get_my_room):
+        for getter in (self.get_user_game_info, self.get_my_room):
             try:
                 event_id = find(await getter())
                 if event_id:

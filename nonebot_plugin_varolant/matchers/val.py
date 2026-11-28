@@ -11,7 +11,7 @@ from nonebot.params import RegexGroup
 from ..config import Config, normalize_login_mode
 from ..core import database, switch, wegame
 from ..core.qq_login import generate_qr_code, get_final_cookies, wait_for_login_result
-from ..core.render import build_help_image
+from ..core.render import build_help_image, render_card
 from ..core.store import test_config_validity
 from ..core.wechat_login import cancel_wechat_tasks, start_wechat_login
 from ..core.wegame_login import generate_wegame_qr, wait_wegame_login
@@ -142,15 +142,16 @@ async def _wx_app_bind(user_id: str) -> None:
     )
 
 
-def _help_image() -> bytes:
-    return build_help_image(plugin_config.varolant_default_login_mode,
-                            plugin_config.varolant_monitor_time,
-                            plugin_config.varolant_timezone)
+async def _help_image() -> bytes:
+    return await render_card(
+        build_help_image, plugin_config.varolant_default_login_mode,
+        plugin_config.varolant_monitor_time, plugin_config.varolant_timezone,
+    )
 
 
 @help_cmd.handle()
 async def _handle_help_shortcut():
-    await help_cmd.finish(MessageSegment.image(_help_image()), reply_message=True)
+    await help_cmd.finish(MessageSegment.image(await _help_image()), reply_message=True)
 
 
 def _auth_time(value: Any) -> str:
@@ -206,7 +207,7 @@ async def _handle_wegame(event: MessageEvent, args: Tuple[Any, ...] = RegexGroup
         cleared = await database.clear_wegame_config(user_id)
         await val_cmd.finish("已清除 WeGame 战绩登录态" if cleared else "当前未绑定 WeGame", reply_message=True)
     if raw and (raw in HELP_ALIASES or lower in HELP_ALIASES):
-        await val_cmd.finish(MessageSegment.image(_help_image()), reply_message=True)
+        await val_cmd.finish(MessageSegment.image(await _help_image()), reply_message=True)
     if raw and lower not in {"wx", "wechat", "微信", "wegame"}:
         await val_cmd.finish(
             "参数无效：瓦登录 / 瓦登录 wx / 瓦登录 清除\n"
@@ -252,7 +253,7 @@ async def _handle_app(event: MessageEvent, args: Tuple[Any, ...] = RegexGroup())
         cleared = await database.clear_app_configs(user_id)
         await app_cmd.finish("已清除全部掌瓦 App 商店账号" if cleared else "当前没有掌瓦 App 商店账号", reply_message=True)
     if raw and (raw in HELP_ALIASES or lower in HELP_ALIASES):
-        await app_cmd.finish(MessageSegment.image(_help_image()), reply_message=True)
+        await app_cmd.finish(MessageSegment.image(await _help_image()), reply_message=True)
     mode = normalize_login_mode(raw) if raw else (
         normalize_login_mode(plugin_config.varolant_default_login_mode) or "wx"
     )

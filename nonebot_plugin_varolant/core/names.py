@@ -1,19 +1,7 @@
-import asyncio
-import json
-import tempfile
-import time
-from pathlib import Path
 from typing import Optional
 
-import aiohttp
-from nonebot.log import logger
-
-VAL_API_AGENTS = "https://valorant-api.com/v1/agents"
-VAL_API_MAPS = "https://valorant-api.com/v1/maps"
-
-_CACHE_TTL = 7 * 24 * 3600  # 一周
-
 _CN_AGENTS = {
+    "ddd5a15c": "遐思",
     "7c8a4701": "迷核",
     "92eeef5d": "禁灭",
     "df1cb487": "幻棱",
@@ -46,6 +34,11 @@ _CN_AGENTS = {
 }
 
 _FALLBACK_MAPS = {
+    "/game/maps/hurm/hurm_yard/hurm_yard": "小镇",
+    "/game/maps/hurm/hurm_bowl/hurm_bowl": "古城",
+    "/game/maps/hurm/hurm_alley/hurm_alley": "商街",
+    "/game/maps/hurm/hurm_helix/hurm_helix": "渔市",
+    "/game/maps/hurm/hurm_hightide/hurm_hightide": "乱次元",
     "/game/maps/ascent/ascent": "亚海悬城",
     "/game/maps/bind/bind": "源工重镇",
     "/game/maps/haven/haven": "隐世修所",
@@ -84,54 +77,47 @@ _TIER_NAMES = {
     27: "源能战魂",
 }
 
-_agents: dict = {}
-_maps: dict = {}
-_loaded_ts: float = 0.0
-_lock = asyncio.Lock()
+_agents: dict[str, str] = {}
+_maps: dict[str, str] = {}
+_modes: dict[str, str] = {}
 
 
-def _cache_path() -> Path:
-    try:
-        from ..paths import cache_dir
-        return cache_dir() / "val_name_maps.json"
-    except Exception:
-        path = Path(tempfile.gettempdir()) / "nonebot_plugin_varolant"
-        path.mkdir(parents=True, exist_ok=True)
-        return path / "val_name_maps.json"
-
-
-def _normalize_map_key(map_id: str) -> str:
-    m = (map_id or "").strip().lower()
-    if not m.startswith("/game/maps/"):
+def normalize_map_key(map_id: str) -> str:
+    path = (map_id or "").strip().lower().rstrip("/").split(".", 1)[0]
+    if path.startswith("/game/maps/"):
+        path = path[len("/game/maps/"):]
+    elif "/" in path:
         return ""
-    parts = m.split("/")
-    return f"/game/maps/{parts[3]}/{parts[3]}" if len(parts) > 3 else ""
+    if not path:
+        return ""
+    if "/" not in path:
+        path = f"hurm/{path}/{path}" if path.startswith("hurm_") else f"{path}/{path}"
+    return f"/game/maps/{path}"
+
+
+def update_catalog(agents, maps, modes) -> None:
+    global _agents, _maps, _modes
+    _agents = {key: row["name"] for guid, row in agents.items()
+               if row["name"] and "�" not in row["name"] for key in (guid, guid[:8])}
+    _maps = {key: row["name"] for key, row in maps.items()
+             if row["name"] and "�" not in row["name"]}
+    _modes = {str(row["id"]).lower(): row["name"] for row in modes
+              if row.get("id") and isinstance(row.get("name"), str) and row["name"]
+              and "�" not in row["name"]}
 
 
 def agent_name(agent_id: str) -> str:
     aid = (agent_id or "").strip().lower()
     if not aid:
         return "未知特工"
-    for prefix, cn in _CN_AGENTS.items():
-        if aid.startswith(prefix):
-            return cn
-    hit = _agents.get(aid)
-    if hit:
-        return hit
-    return "特工-" + aid[:8]
+    return _agents.get(aid) or _agents.get(aid[:8]) or _CN_AGENTS.get(aid[:8]) or "特工-" + aid[:8]
 
 
 def map_name(map_id: str) -> str:
     if not map_id:
         return "未知地图"
-    hit = _maps.get(map_id.lower())
-    if hit:
-        return hit
-    key = _normalize_map_key(map_id)
-    if key and key in _FALLBACK_MAPS:
-        return _FALLBACK_MAPS[key]
-    short = map_id.rstrip("/").split("/")[-1] or map_id
-    return short
+    key = normalize_map_key(map_id)
+    return _maps.get(key) or _FALLBACK_MAPS.get(key) or map_id.rstrip("/").split("/")[-1]
 
 
 def tier_name(tier: Optional[int]) -> str:
@@ -139,82 +125,21 @@ def tier_name(tier: Optional[int]) -> str:
         return "未定级"
     return _TIER_NAMES.get(int(tier), f"段位{tier}")
 
-# WeGame matchModeKey 通过 `GetMap`/对局数据得到，常见值如下；未收录时原样展示。
+
 _MODE_NAMES = {
-    "competitive": "竞技模式", "unrated": "一般模式", "spikerush": "爆能快攻",
-    "deathmatch": "团队死斗", "ggteam": "武装升级", "onefa": "非排位",
-    "gungame": "枪王之王", "hurm": "极速竞技", "swiftplay": "超速冲点",
-    "premier": "冠军巡回赛", "custom": "自定义", "newmap": "一般模式",
-    "skirmish2v2": "斗牛2v2",
+    "competitive": "竞技模式", "unrated": "普通模式", "spikerush": "爆能快攻",
+    "deathmatch": "乱斗模式", "ggteam": "武装升级", "onefa": "非排位",
+    "gungame": "枪王之王", "hurm": "团队乱斗", "swiftplay": "极速模式",
+    "premier": "冠军巡回赛", "custom": "自定义游戏", "newmap": "新地图模式",
+    "replication": "克隆模式", "snowball": "雪球大战", "valaram": "爆能大乱斗",
+    "dodgeball": "夺还模式", "skirmishascension1v1": "斗牛：晋升赛1V1",
+    "skirmishascension2v2": "斗牛：晋升赛2V2", "fortcollins": "回防模式",
+    "abilitydraftarena": "异变轮战", "255": "全部模式",
 }
 
 
 def mode_name(mode_key: str) -> str:
-    m = (mode_key or "").strip().lower()
-    if not m:
-        return "未知模式"
-    if "#" in m:
-        m = m.split("#")[-1]
-    return _MODE_NAMES.get(m, m)
-
-
-async def refresh_name_maps(force: bool = False) -> None:
-    """从 valorant-api.com 拉全量特工/地图中文名，带磁盘缓存。"""
-    global _agents, _maps, _loaded_ts
-    if not force and _agents and time.time() - _loaded_ts < _CACHE_TTL:
-        return
-    async with _lock:
-        if not force and _agents and time.time() - _loaded_ts < _CACHE_TTL:
-            return
-        cache_file = _cache_path()
-        fresh_agents: dict = {}
-        fresh_maps: dict = {}
-        try:
-            async with aiohttp.ClientSession() as session:
-                resp = await session.get(VAL_API_AGENTS, params={"language": "zh-CN"},
-                                         timeout=aiohttp.ClientTimeout(total=20))
-                if resp.status == 200:
-                    body = await resp.json(content_type=None)
-                    for a in body.get("data", []):
-                        if a.get("isPlayableCharacter"):
-                            fresh_agents[a["uuid"].lower()] = a.get("displayName") or a["uuid"][:8]
-                resp2 = await session.get(VAL_API_MAPS, params={"language": "zh-CN"},
-                                          timeout=aiohttp.ClientTimeout(total=20))
-                if resp2.status == 200:
-                    body2 = await resp2.json(content_type=None)
-                    for m in body2.get("data", []):
-                        url = (m.get("mapUrl") or m.get("assetPath") or "").lower()
-                        if url:
-                            fresh_maps[url] = m.get("displayName") or url.rsplit("/", 1)[-1]
-        except Exception as e:
-            logger.warning(f"拉取名映射失败: {e}")
-
-        if fresh_agents or fresh_maps:
-            _agents, _maps = fresh_agents, fresh_maps
-            _loaded_ts = time.time()
-            try:
-                cache_file.parent.mkdir(parents=True, exist_ok=True)
-                cache_file.write_text(json.dumps(
-                    {"agents": _agents, "maps": _maps, "ts": _loaded_ts},
-                    ensure_ascii=False), encoding="utf-8")
-                logger.info(f"名映射刷新: 特工 {len(_agents)}，地图 {len(_maps)}")
-            except OSError as e:
-                logger.warning(f"写入名映射缓存失败: {e}")
-            return
-
-        # 网络失败 → 读磁盘缓存
-        if cache_file.exists():
-            try:
-                saved = json.loads(cache_file.read_text(encoding="utf-8"))
-                _agents, _maps = saved.get("agents", {}), saved.get("maps", {})
-                _loaded_ts = saved.get("ts", 0.0)
-                if _agents or _maps:
-                    logger.info(f"名映射走磁盘缓存: 特工 {len(_agents)}，地图 {len(_maps)}")
-                    return
-            except (OSError, ValueError) as e:
-                logger.warning(f"读取名映射缓存失败: {e}")
-
-        # 最后兜底
-        _agents.update({k: v for k, v in _CN_AGENTS.items() if k not in _agents})
-        _maps.update(_FALLBACK_MAPS)
-        _loaded_ts = time.time()
+    key = (mode_key or "").strip().lower().rsplit("#", 1)[-1]
+    if key == "skirmish2v2":
+        return "斗牛2v2"
+    return _modes.get(key) or _MODE_NAMES.get(key) or key or "未知模式"
